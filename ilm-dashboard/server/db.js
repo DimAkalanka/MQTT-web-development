@@ -2,9 +2,6 @@ const Database = require("better-sqlite3");
 
 const db = new Database("ilm.db");
 
-// ======================================================
-// TABLES
-// ======================================================
 db.exec(`
 CREATE TABLE IF NOT EXISTS devices (
   id TEXT PRIMARY KEY,
@@ -52,13 +49,21 @@ CREATE TABLE IF NOT EXISTS master_metrics (
   id INTEGER PRIMARY KEY CHECK (id=1),
   voltage_rms REAL,
   frequency REAL,
+  event_code INTEGER,
+  event_name TEXT,
+  H3_percent REAL,
+  H5_percent REAL,
+  H7_percent REAL,
+  H9_percent REAL,
+  H11_percent REAL,
+  H13_percent REAL,
+  harmonics_present INTEGER,
+  action_triggered INTEGER,
+  action_reason TEXT,
   updated_at TEXT
 );
 `);
 
-// ======================================================
-// SEED DEVICES
-// ======================================================
 const seedDevices = [
   { id: "plug_a", name: "Plug A" },
   { id: "plug_b", name: "Plug B" },
@@ -69,9 +74,6 @@ for (const dev of seedDevices) {
   ins.run(dev.id, dev.name);
 }
 
-// ======================================================
-// SEED DEVICE STATE
-// ======================================================
 const seedState = db.prepare(`
   INSERT OR IGNORE INTO device_state (device_id, is_on, updated_at)
   VALUES (?, 1, ?)
@@ -81,12 +83,13 @@ for (const dev of seedDevices) {
   seedState.run(dev.id, new Date().toISOString());
 }
 
-// ======================================================
-// SEED MASTER ROW
-// ======================================================
 db.prepare(`
-  INSERT OR IGNORE INTO master_metrics (id, voltage_rms, frequency, updated_at)
-  VALUES (1, 0, 0, ?)
+  INSERT OR IGNORE INTO master_metrics (
+    id, voltage_rms, frequency, event_code, event_name,
+    H3_percent, H5_percent, H7_percent, H9_percent, H11_percent, H13_percent,
+    harmonics_present, action_triggered, action_reason, updated_at
+  )
+  VALUES (1, 0, 0, 0, 'UNKNOWN', 0, 0, 0, 0, 0, 0, 0, 0, '', ?)
 `).run(new Date().toISOString());
 
 module.exports = db;

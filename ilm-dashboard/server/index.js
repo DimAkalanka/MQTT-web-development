@@ -17,29 +17,23 @@ const io = new Server(server, { cors: { origin: "*" } });
 // MQTT CONFIG
 // ======================================================
 const MQTT_BROKER_URL = "mqtt://192.168.90.253:1883";
-// If broker runs on another PC:
-// const MQTT_BROKER_URL = "mqtt://192.168.8.100:1883";
-
 const mqttClient = mqtt.connect(MQTT_BROKER_URL);
 
 mqttClient.on("connect", () => {
   console.log("Connected to MQTT broker");
 
-  // Subscribe to master metrics
   mqttClient.subscribe("ilm/master/metrics", (err) => {
     if (err) console.error("Failed to subscribe to ilm/master/metrics:", err.message);
     else console.log("Subscribed: ilm/master/metrics");
   });
 
-  // Subscribe to all plug metrics
   mqttClient.subscribe("ilm/plug/+/metrics", (err) => {
-    if (err) console.error("Failed to subscribe to plug metrics:", err.message);
+    if (err) console.error("Failed to subscribe to ilm/plug/+/metrics:", err.message);
     else console.log("Subscribed: ilm/plug/+/metrics");
   });
 
-  // Optional: subscribe to state acknowledgements from plugs
   mqttClient.subscribe("ilm/plug/+/state", (err) => {
-    if (err) console.error("Failed to subscribe to plug states:", err.message);
+    if (err) console.error("Failed to subscribe to ilm/plug/+/state:", err.message);
     else console.log("Subscribed: ilm/plug/+/state");
   });
 });
@@ -54,35 +48,126 @@ mqttClient.on("reconnect", () => {
 
 mqttClient.on("message", (topic, messageBuffer) => {
   console.log("MQTT RX:", topic, messageBuffer.toString());
+
   try {
-    const message = messageBuffer.toString();
-    const payload = JSON.parse(message);
+    const payload = JSON.parse(messageBuffer.toString());
 
     // ======================================================
     // MASTER METRICS
-    // Topic: ilm/master/metrics
-    // Payload: { voltage_rms, frequency }
     // ======================================================
     if (topic === "ilm/master/metrics") {
-      const { voltage_rms, frequency } = payload;
+      const {
+        voltage_rms,
+        frequency,
+        event_code,
+        event_name,
+        H3_percent,
+        H5_percent,
+        H7_percent,
+        H9_percent,
+        H11_percent,
+        H13_percent,
+        harmonics_present,
+        action_triggered,
+        action_reason
+      } = payload;
 
-      if (typeof voltage_rms !== "number" || typeof frequency !== "number") {
+      if (
+        typeof voltage_rms !== "number" ||
+        typeof frequency !== "number" ||
+        typeof event_code !== "number" ||
+        typeof event_name !== "string"
+      ) {
         console.log("Invalid master payload:", payload);
         return;
       }
 
+      const prev = db.prepare(`
+        SELECT event_code, event_name
+        FROM master_metrics
+        WHERE id=1
+      `).get();
+
       db.prepare(`
-        INSERT INTO master_metrics (id, voltage_rms, frequency, updated_at)
-        VALUES (1, ?, ?, ?)
+        INSERT INTO master_metrics (
+          id, voltage_rms, frequency, event_code, event_name,
+          H3_percent, H5_percent, H7_percent, H9_percent, H11_percent, H13_percent,
+          harmonics_present, action_triggered, action_reason, updated_at
+        )
+        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           voltage_rms = excluded.voltage_rms,
           frequency = excluded.frequency,
+          event_code = excluded.event_code,
+          event_name = excluded.event_name,
+          H3_percent = excluded.H3_percent,
+          H5_percent = excluded.H5_percent,
+          H7_percent = excluded.H7_percent,
+          H9_percent = excluded.H9_percent,
+          H11_percent = excluded.H11_percent,
+          H13_percent = excluded.H13_percent,
+          harmonics_present = excluded.harmonics_present,
+          action_triggered = excluded.action_triggered,
+          action_reason = excluded.action_reason,
           updated_at = excluded.updated_at
-      `).run(voltage_rms, frequency, new Date().toISOString());
+      `).run(
+        voltage_rms,
+        frequency,
+        event_code,
+        event_name,
+        H3_percent ?? 0,
+        H5_percent ?? 0,
+        H7_percent ?? 0,
+        H9_percent ?? 0,
+        H11_percent ?? 0,
+        H13_percent ?? 0,
+        harmonics_present ? 1 : 0,
+        action_triggered ? 1 : 0,
+        action_reason ?? "",
+        new Date().toISOString()
+      );
+
+      // optional PQ event logging when event changes and not NORMAL/UNKNOWN
+      if (
+        prev &&
+        prev.event_code !== event_code &&
+        event_name !== "NORMAL" &&
+        event_name !== "UNKNOWN"
+      ) {
+        const severity =
+          event_name.includes("INTERRUPT")
+            ? "high"
+            : event_name.includes("SAG") || event_name.includes("SWELL")
+            ? "medium"
+            : "low";
+
+        db.prepare(`
+          INSERT INTO pq_events(device_id, event_type, occurred_at, frequency, voltage_value, severity)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(
+          "master",
+          event_name,
+          new Date().toISOString(),
+          frequency,
+          voltage_rms,
+          severity
+        );
+      }
 
       io.emit("master_metrics", {
         voltage_rms,
         frequency,
+        event_code,
+        event_name,
+        H3_percent: H3_percent ?? 0,
+        H5_percent: H5_percent ?? 0,
+        H7_percent: H7_percent ?? 0,
+        H9_percent: H9_percent ?? 0,
+        H11_percent: H11_percent ?? 0,
+        H13_percent: H13_percent ?? 0,
+        harmonics_present: !!harmonics_present,
+        action_triggered: !!action_triggered,
+        action_reason: action_reason ?? ""
       });
 
       console.log("Master metrics updated:", payload);
@@ -91,9 +176,6 @@ mqttClient.on("message", (topic, messageBuffer) => {
 
     // ======================================================
     // PLUG METRICS
-    // Topic: ilm/plug/plug_a/metrics
-    // Topic: ilm/plug/plug_b/metrics
-    // Payload: { current_rms, active_power, power_factor }
     // ======================================================
     const plugMetricsMatch = topic.match(/^ilm\/plug\/([^/]+)\/metrics$/);
     if (plugMetricsMatch) {
@@ -119,14 +201,30 @@ mqttClient.on("message", (topic, messageBuffer) => {
           updated_at = excluded.updated_at
       `).run(device_id, current_rms, active_power, power_factor, new Date().toISOString());
 
-      const master = db
-        .prepare("SELECT voltage_rms, frequency FROM master_metrics WHERE id=1")
-        .get();
+      const master = db.prepare(`
+        SELECT
+          voltage_rms, frequency, event_code, event_name,
+          H3_percent, H5_percent, H7_percent, H9_percent, H11_percent, H13_percent,
+          harmonics_present, action_triggered, action_reason
+        FROM master_metrics
+        WHERE id=1
+      `).get();
 
       io.to(device_id).emit("metrics", {
         device_id,
         voltage_rms: master?.voltage_rms ?? null,
         frequency: master?.frequency ?? null,
+        event_code: master?.event_code ?? null,
+        event_name: master?.event_name ?? null,
+        H3_percent: master?.H3_percent ?? 0,
+        H5_percent: master?.H5_percent ?? 0,
+        H7_percent: master?.H7_percent ?? 0,
+        H9_percent: master?.H9_percent ?? 0,
+        H11_percent: master?.H11_percent ?? 0,
+        H13_percent: master?.H13_percent ?? 0,
+        harmonics_present: !!master?.harmonics_present,
+        action_triggered: !!master?.action_triggered,
+        action_reason: master?.action_reason ?? "",
         current_rms,
         active_power,
         power_factor,
@@ -137,10 +235,7 @@ mqttClient.on("message", (topic, messageBuffer) => {
     }
 
     // ======================================================
-    // OPTIONAL PLUG STATE FEEDBACK
-    // Topic: ilm/plug/plug_a/state
-    // Topic: ilm/plug/plug_b/state
-    // Payload: { is_on }
+    // PLUG STATE FEEDBACK
     // ======================================================
     const plugStateMatch = topic.match(/^ilm\/plug\/([^/]+)\/state$/);
     if (plugStateMatch) {
@@ -180,13 +275,18 @@ app.get("/api/devices", (req, res) => {
   res.json(rows);
 });
 
-// Latest metrics for one device
+// Latest merged metrics for one device
 app.get("/api/metrics/:deviceId", (req, res) => {
   const { deviceId } = req.params;
 
-  const master = db
-    .prepare("SELECT voltage_rms, frequency, updated_at FROM master_metrics WHERE id=1")
-    .get();
+  const master = db.prepare(`
+    SELECT
+      voltage_rms, frequency, event_code, event_name,
+      H3_percent, H5_percent, H7_percent, H9_percent, H11_percent, H13_percent,
+      harmonics_present, action_triggered, action_reason, updated_at
+    FROM master_metrics
+    WHERE id=1
+  `).get();
 
   const plug = db.prepare(`
     SELECT device_id, current_rms, active_power, power_factor, updated_at
@@ -198,6 +298,17 @@ app.get("/api/metrics/:deviceId", (req, res) => {
     device_id: deviceId,
     voltage_rms: master?.voltage_rms ?? null,
     frequency: master?.frequency ?? null,
+    event_code: master?.event_code ?? null,
+    event_name: master?.event_name ?? null,
+    H3_percent: master?.H3_percent ?? 0,
+    H5_percent: master?.H5_percent ?? 0,
+    H7_percent: master?.H7_percent ?? 0,
+    H9_percent: master?.H9_percent ?? 0,
+    H11_percent: master?.H11_percent ?? 0,
+    H13_percent: master?.H13_percent ?? 0,
+    harmonics_present: !!master?.harmonics_present,
+    action_triggered: !!master?.action_triggered,
+    action_reason: master?.action_reason ?? "",
     current_rms: plug?.current_rms ?? null,
     active_power: plug?.active_power ?? null,
     power_factor: plug?.power_factor ?? null,
@@ -214,7 +325,7 @@ app.get("/api/events/:deviceId", (req, res) => {
   res.json(rows);
 });
 
-// Reports list for one device
+// Reports list
 app.get("/api/reports/:deviceId", (req, res) => {
   const { deviceId } = req.params;
   const rows = db
@@ -229,7 +340,7 @@ app.get("/api/reports/:deviceId", (req, res) => {
   res.json(rows);
 });
 
-// Download report as JSON
+// Download report
 app.get("/api/reports/:deviceId/:date/download", (req, res) => {
   const { deviceId, date } = req.params;
   const row = db
@@ -245,10 +356,8 @@ app.get("/api/reports/:deviceId/:date/download", (req, res) => {
 });
 
 // ======================================================
-// DEVICE ON/OFF STATE
+// DEVICE STATE
 // ======================================================
-
-// Get current ON/OFF state
 app.get("/api/state/:deviceId", (req, res) => {
   const { deviceId } = req.params;
 
@@ -259,7 +368,6 @@ app.get("/api/state/:deviceId", (req, res) => {
   res.json(row || { device_id: deviceId, is_on: 1 });
 });
 
-// Update ON/OFF state and publish MQTT control command
 app.post("/api/state/:deviceId", (req, res) => {
   const { deviceId } = req.params;
   const { is_on } = req.body;
@@ -276,7 +384,6 @@ app.post("/api/state/:deviceId", (req, res) => {
       updated_at = excluded.updated_at
   `).run(deviceId, is_on, new Date().toISOString());
 
-  // Publish control command to plug
   mqttClient.publish(
     `ilm/plug/${deviceId}/control`,
     JSON.stringify({ is_on }),
@@ -290,7 +397,6 @@ app.post("/api/state/:deviceId", (req, res) => {
     }
   );
 
-  // Notify frontend immediately
   io.to(deviceId).emit("state", { device_id: deviceId, is_on });
 
   res.json({ device_id: deviceId, is_on });
@@ -318,7 +424,7 @@ io.on("connection", (socket) => {
 });
 
 // ======================================================
-// START SERVER
+// START
 // ======================================================
 const PORT = 5000;
 server.listen(PORT, () => {

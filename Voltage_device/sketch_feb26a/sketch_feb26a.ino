@@ -13,25 +13,25 @@
 #define WIFI_SSID     "Akalanka"
 #define WIFI_PASSWORD "12345678"
 
-#define MQTT_BROKER "192.168.90.253"
-#define MQTT_PORT 1883
+#define MQTT_BROKER   "192.168.90.253"
+#define MQTT_PORT     1883
 
 /* ------------------ Sampling ------------------ */
-#define FS       1000
-#define F_EXPECT 50
-#define CYCLES_FOR_MEAN  10
-#define SAMPLES_PER_CYCLE (FS / F_EXPECT)
-#define TOTAL_SAMPLES     (SAMPLES_PER_CYCLE * CYCLES_FOR_MEAN)
+#define FS                 1000
+#define F_EXPECT           50
+#define CYCLES_FOR_MEAN    10
+#define SAMPLES_PER_CYCLE  (FS / F_EXPECT)
+#define TOTAL_SAMPLES      (SAMPLES_PER_CYCLE * CYCLES_FOR_MEAN)
 
 /* ------------------ ADC/Scaling ------------------ */
-#define ADC_MAX          4095.0
-#define VREF             3.3
+#define ADC_MAX            4095.0
+#define VREF               3.3
 
-#define VOLTAGE_DIV      0.66
-#define BIAS_VOLTAGE     1.65
+#define VOLTAGE_DIV        0.66
+#define BIAS_VOLTAGE       1.65
 
-#define ZMPT_SENSITIVITY 0.00388
-#define SLOPE_COM        1.0
+#define ZMPT_SENSITIVITY   0.00388
+#define SLOPE_COM          1.0
 
 /* ------------------ LCD ------------------ */
 LiquidCrystal_I2C lcd(0x27, 16, 2);
@@ -44,6 +44,11 @@ WiFiClient espClient;
 PubSubClient mqttClient(espClient);
 
 const char* topicMasterMetrics = "ilm/master/metrics";
+
+/* ------------------ Timers ------------------ */
+unsigned long lastWiFiAttempt = 0;
+unsigned long lastMQTTAttempt = 0;
+unsigned long lastPublishTime = 0;
 
 /* Convert ADC reading to mains volts (instantaneous) */
 static inline float adcToMainsVolts(int adcValue) {
@@ -89,11 +94,11 @@ float estimateFreqZeroCross(float mean) {
   int periodCount = 0;
 
   for (int i = 1; i < TOTAL_SAMPLES; i++) {
-    float y0 = (x[i - 1] - mean);
-    float y1 = (x[i] - mean);
+    float y0 = x[i - 1] - mean;
+    float y1 = x[i] - mean;
 
     if (y0 < 0.0f && y1 >= 0.0f) {
-      float denom = (y1 - y0);
+      float denom = y1 - y0;
       if (fabs(denom) < 1e-12f) continue;
 
       float frac = (-y0) / denom;
@@ -110,55 +115,86 @@ float estimateFreqZeroCross(float mean) {
     }
   }
 
-  if (periodCount < 2) return 0.0f;
+  if (periodCount < 1) return 0.0f;
+
   double Tavg = periodSum / (double)periodCount;
   return (float)(1.0 / Tavg);
 }
 
 const char* classifyDisturbance(float Vrms) {
   const float Vnom = 230.0;
+
   if (0.90f * Vnom <= Vrms && Vrms <= 1.10f * Vnom) return "VOLT NORMAL";
   else if (Vrms <= 0.10f * Vnom) return "INTERRUPT";
   else if (Vrms < 0.90f * Vnom) return "VOLT SAG";
   else return "VOLT SWELL";
 }
 
-void updateLCD(float Vrms, float freq, const char* status) {
-  lcd.setCursor(0, 0);
+void printLinePadded(uint8_t col, uint8_t row, const char* text) {
+  lcd.setCursor(col, row);
+  lcd.print(text);
+  int len = strlen(text);
+  for (int i = len; i < 16 - col; i++) lcd.print(' ');
+}
+
+void showStatusScreen(const char* line1, const char* line2) {
+  lcd.clear();
+  printLinePadded(0, 0, line1);
+  printLinePadded(0, 1, line2);
+}
+
+void updateLCD(float Vrms, float freq, const char* status, bool wifiOK, bool mqttOK) {
   char line1[17];
+  char line2[17];
+
   snprintf(line1, sizeof(line1), "%6.1fV %5.2fHz", Vrms, freq);
+
+  if (!wifiOK) {
+    snprintf(line2, sizeof(line2), "WiFi DOWN");
+  } else if (!mqttOK) {
+    snprintf(line2, sizeof(line2), "MQTT DOWN");
+  } else {
+    snprintf(line2, sizeof(line2), "%s", status);
+  }
+
+  lcd.setCursor(0, 0);
   lcd.print(line1);
   for (int i = strlen(line1); i < 16; i++) lcd.print(' ');
 
   lcd.setCursor(0, 1);
-  lcd.print(status);
-  for (int i = strlen(status); i < 16; i++) lcd.print(' ');
+  lcd.print(line2);
+  for (int i = strlen(line2); i < 16; i++) lcd.print(' ');
 }
 
-void connectWiFi() {
+void connectWiFiNonBlocking() {
+  if (WiFi.status() == WL_CONNECTED) return;
+
+  unsigned long now = millis();
+  if (now - lastWiFiAttempt < 5000) return;
+
+  lastWiFiAttempt = now;
+
+  Serial.println("Attempting WiFi connection...");
+  WiFi.disconnect(true, true);
+  delay(200);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.print("Connecting WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
-    Serial.print(".");
-    delay(500);
-  }
-  Serial.println("\nWiFi Connected");
-  Serial.print("IP: ");
-  Serial.println(WiFi.localIP());
 }
 
-void connectMQTT() {
-  while (!mqttClient.connected()) {
-    Serial.print("Connecting MQTT...");
+void connectMQTTNonBlocking() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (mqttClient.connected()) return;
 
-    if (mqttClient.connect("esp32-master")) {
-      Serial.println("connected");
-    } else {
-      Serial.print("failed, rc=");
-      Serial.print(mqttClient.state());
-      Serial.println(" retrying in 2 seconds");
-      delay(2000);
-    }
+  unsigned long now = millis();
+  if (now - lastMQTTAttempt < 2000) return;
+
+  lastMQTTAttempt = now;
+
+  Serial.print("Connecting MQTT... ");
+  if (mqttClient.connect("esp32-master")) {
+    Serial.println("connected");
+  } else {
+    Serial.print("failed, rc=");
+    Serial.println(mqttClient.state());
   }
 }
 
@@ -173,40 +209,55 @@ void sendMasterToMQTT(float Vrms, float freq) {
   serializeJson(doc, payload, sizeof(payload));
 
   bool ok = mqttClient.publish(topicMasterMetrics, payload);
+
   Serial.print("Published master metrics: ");
   Serial.println(ok ? "OK" : "FAILED");
 }
 
 void setup() {
   Serial.begin(115200);
+  delay(500);
 
   analogReadResolution(12);
   analogSetAttenuation(ADC_11db);
 
   Wire.begin(21, 22);
+
   lcd.init();
   lcd.backlight();
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("PQ Monitor");
-  delay(700);
-  lcd.clear();
+  showStatusScreen("PQ Monitor", "Starting...");
+  delay(1000);
 
-  connectWiFi();
-
+  WiFi.mode(WIFI_STA);
   mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
+
+  showStatusScreen("Connecting...", "WiFi/MQTT");
+  connectWiFiNonBlocking();
 }
 
 void loop() {
-  if (WiFi.status() != WL_CONNECTED) {
-    connectWiFi();
+  bool wifiOK = (WiFi.status() == WL_CONNECTED);
+
+  if (!wifiOK) {
+    connectWiFiNonBlocking();
+  } else {
+    static bool printedIP = false;
+    if (!printedIP) {
+      Serial.println("WiFi Connected");
+      Serial.print("ESP32 IP: ");
+      Serial.println(WiFi.localIP());
+      printedIP = true;
+    }
+
+    connectMQTTNonBlocking();
+    mqttClient.loop();
   }
 
-  if (!mqttClient.connected()) {
-    connectMQTT();
+  // If WiFi disconnects later, allow IP print again on next connect
+  if (!wifiOK) {
+    static bool resetIPPrint = true;
+    resetIPPrint = true;
   }
-
-  mqttClient.loop();
 
   sampleBlock();
 
@@ -216,16 +267,25 @@ void loop() {
 
   const char* status = classifyDisturbance(Vrms);
 
-  updateLCD(Vrms, freq, status);
+  updateLCD(Vrms, freq, status, wifiOK, mqttClient.connected());
 
   Serial.print("Vrms=");
   Serial.print(Vrms, 2);
   Serial.print(" V, f=");
   Serial.print(freq, 2);
   Serial.print(" Hz, ");
-  Serial.println(status);
+  Serial.print(status);
+  Serial.print(" | WiFi=");
+  Serial.print(wifiOK ? "OK" : "DOWN");
+  Serial.print(" | MQTT=");
+  Serial.println(mqttClient.connected() ? "OK" : "DOWN");
 
-  sendMasterToMQTT(Vrms, freq);
+  if (millis() - lastPublishTime >= 1000) {
+    lastPublishTime = millis();
+    if (mqttClient.connected()) {
+      sendMasterToMQTT(Vrms, freq);
+    }
+  }
 
-  delay(500);
+  delay(200);
 }
