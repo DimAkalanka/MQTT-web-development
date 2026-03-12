@@ -16,7 +16,7 @@ const io = new Server(server, { cors: { origin: "*" } });
 // ======================================================
 // MQTT CONFIG
 // ======================================================
-const MQTT_BROKER_URL = "mqtt://localhost:1883";
+const MQTT_BROKER_URL = "mqtt://192.168.90.253:1883";
 // If broker runs on another PC:
 // const MQTT_BROKER_URL = "mqtt://192.168.8.100:1883";
 
@@ -53,6 +53,7 @@ mqttClient.on("reconnect", () => {
 });
 
 mqttClient.on("message", (topic, messageBuffer) => {
+  console.log("MQTT RX:", topic, messageBuffer.toString());
   try {
     const message = messageBuffer.toString();
     const payload = JSON.parse(message);
