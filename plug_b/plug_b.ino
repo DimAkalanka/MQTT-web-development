@@ -1,27 +1,25 @@
 #include <WiFi.h>
-#include <HTTPClient.h>
+#include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <math.h>
 
-// ================== SETTINGS ==================
+// ================== USER SETTINGS ==================
 #define WIFI_SSID "Akalanka"
 #define WIFI_PASSWORD "12345678"
 
-// Your Node backend (local)
-#define SERVER_BASE "http://192.168.135.253:5000"
+// MQTT broker = your Node.js/MQTT broker PC IP
+#define MQTT_BROKER "192.168.90.253"
+#define MQTT_PORT 1883
 
-// ✅ Plug B ID
 #define DEVICE_ID "plug_b"
 
 // Relay control pin
 #define RELAY_PIN 8
+#define RELAY_ON  LOW
+#define RELAY_OFF HIGH
+// ===================================================
 
-// If relay action is reversed, swap these:
-#define RELAY_ON  HIGH
-#define RELAY_OFF LOW
-// =============================================
-
-// Sensor pins (change if your wiring differs)
+// Sensor pins
 #define SENSOR_PIN 2
 #define IMPULSE_PIN 3
 
@@ -38,6 +36,7 @@
 #define IMPULSE_THRESHOLD 3.0
 const float ADC_RESOLUTION = 4095.0;
 
+// Buffers
 float currentSamples[SAMPLES_PER_WINDOW];
 unsigned long timestamps[SAMPLES_PER_WINDOW];
 
@@ -48,20 +47,58 @@ bool impulseDetected = false;
 bool impulseHigh = false;
 unsigned long impulseMidTimestamp = 0;
 
-// Poll control state
-unsigned long lastControlPollMs = 0;
-const unsigned long CONTROL_POLL_INTERVAL_MS = 1500;
+// MQTT/WiFi
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
 
-String urlIngestPlug() {
-  return String(SERVER_BASE) + "/api/ingest/plug";
-}
+char topicMetrics[64];
+char topicControl[64];
+char topicState[64];
 
-String urlGetState() {
-  return String(SERVER_BASE) + "/api/state/" + String(DEVICE_ID);
-}
-
+// -------------------- Helpers --------------------
 void setRelay(bool on) {
   digitalWrite(RELAY_PIN, on ? RELAY_ON : RELAY_OFF);
+}
+
+void publishState(bool on) {
+  StaticJsonDocument<128> doc;
+  doc["is_on"] = on ? 1 : 0;
+
+  char payload[128];
+  serializeJson(doc, payload, sizeof(payload));
+
+  mqttClient.publish(topicState, payload, true);
+}
+
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  char msg[256];
+  if (length >= sizeof(msg)) length = sizeof(msg) - 1;
+
+  memcpy(msg, payload, length);
+  msg[length] = '\0';
+
+  Serial.print("MQTT message on topic: ");
+  Serial.println(topic);
+  Serial.print("Payload: ");
+  Serial.println(msg);
+
+  StaticJsonDocument<256> doc;
+  DeserializationError err = deserializeJson(doc, msg);
+  if (err) {
+    Serial.println("JSON parse error in MQTT callback");
+    return;
+  }
+
+  if (String(topic) == topicControl) {
+    int is_on = doc["is_on"] | 1;
+    bool relayOn = (is_on == 1);
+
+    setRelay(relayOn);
+    publishState(relayOn);
+
+    Serial.print("Relay changed from MQTT. is_on = ");
+    Serial.println(is_on);
+  }
 }
 
 void connectWiFi() {
@@ -71,62 +108,52 @@ void connectWiFi() {
     Serial.print(".");
     delay(500);
   }
-  Serial.println("\n✅ WiFi Connected");
+  Serial.println("\nWiFi Connected");
   Serial.print("IP: ");
   Serial.println(WiFi.localIP());
 }
 
-// GET state from backend
-void pollControlState() {
-  if (WiFi.status() != WL_CONNECTED) return;
+void connectMQTT() {
+  while (!mqttClient.connected()) {
+    Serial.print("Connecting MQTT...");
 
-  HTTPClient http;
-  http.begin(urlGetState());
+    String clientId = String("esp32-") + DEVICE_ID;
 
-  int code = http.GET();
-  if (code == 200) {
-    String payload = http.getString();
-    StaticJsonDocument<256> doc;
+    if (mqttClient.connect(clientId.c_str())) {
+      Serial.println("connected");
 
-    if (deserializeJson(doc, payload) == DeserializationError::Ok) {
-      int is_on = doc["is_on"] | 1;
-      setRelay(is_on == 1);
-      Serial.print("🔁 PlugB state is_on=");
-      Serial.println(is_on);
+      mqttClient.subscribe(topicControl);
+      Serial.print("Subscribed to: ");
+      Serial.println(topicControl);
+
+      // publish current state once after connect
+      publishState(true);
     } else {
-      Serial.println("❌ JSON parse error (state)");
+      Serial.print("failed, rc=");
+      Serial.print(mqttClient.state());
+      Serial.println(" retrying in 2 seconds");
+      delay(2000);
     }
-  } else {
-    Serial.print("❌ State GET failed code=");
-    Serial.println(code);
   }
-  http.end();
 }
 
-// POST plug metrics to backend
 void sendPlugMetrics(float currentRMS, float powerW, float pf) {
-  if (WiFi.status() != WL_CONNECTED) return;
+  if (!mqttClient.connected()) return;
 
   StaticJsonDocument<256> doc;
-  doc["device_id"] = DEVICE_ID;
   doc["current_rms"] = currentRMS;
   doc["active_power"] = powerW;
   doc["power_factor"] = pf;
 
-  String body;
-  serializeJson(doc, body);
+  char payload[256];
+  serializeJson(doc, payload, sizeof(payload));
 
-  HTTPClient http;
-  http.begin(urlIngestPlug());
-  http.addHeader("Content-Type", "application/json");
-
-  int code = http.POST(body);
-  http.end();
-
-  Serial.print("📤 PlugB POST ingest code=");
-  Serial.println(code);
+  bool ok = mqttClient.publish(topicMetrics, payload);
+  Serial.print("Published plug metrics: ");
+  Serial.println(ok ? "OK" : "FAILED");
 }
 
+// -------------------- Setup --------------------
 void setup() {
   Serial.begin(19200);
 
@@ -134,19 +161,31 @@ void setup() {
   analogSetAttenuation(ADC_11db);
 
   pinMode(RELAY_PIN, OUTPUT);
-  setRelay(true); // default ON
+  setRelay(true);   // default ON
+
+  snprintf(topicMetrics, sizeof(topicMetrics), "ilm/plug/%s/metrics", DEVICE_ID);
+  snprintf(topicControl, sizeof(topicControl), "ilm/plug/%s/control", DEVICE_ID);
+  snprintf(topicState, sizeof(topicState), "ilm/plug/%s/state", DEVICE_ID);
 
   connectWiFi();
+
+  mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
+  mqttClient.setCallback(mqttCallback);
 }
 
+// -------------------- Loop --------------------
 void loop() {
-  // Control polling
-  if (millis() - lastControlPollMs >= CONTROL_POLL_INTERVAL_MS) {
-    lastControlPollMs = millis();
-    pollControlState();
+  if (WiFi.status() != WL_CONNECTED) {
+    connectWiFi();
   }
 
-  // Detect impulse
+  if (!mqttClient.connected()) {
+    connectMQTT();
+  }
+
+  mqttClient.loop();
+
+  // 1) Detect impulse
   if (!impulseDetected) {
     int impulseADC = analogRead(IMPULSE_PIN);
     float impulseVoltage = (impulseADC / ADC_RESOLUTION) * VREF;
@@ -168,7 +207,7 @@ void loop() {
     return;
   }
 
-  // Sample current
+  // 2) Sample current
   if (micros() - lastSampleTime >= SAMPLING_INTERVAL_US) {
     lastSampleTime = micros();
 
@@ -182,8 +221,8 @@ void loop() {
       sampleIndex++;
     }
 
+    // 3) Process window
     if (sampleIndex >= SAMPLES_PER_WINDOW) {
-      // Mean remove + RMS
       float sum = 0.0;
       for (int i = 0; i < SAMPLES_PER_WINDOW; i++) sum += currentSamples[i];
       float mean = sum / SAMPLES_PER_WINDOW;
@@ -198,13 +237,15 @@ void loop() {
       float currentRMS = sqrt(sumSquares / SAMPLES_PER_WINDOW);
       currentRMS = (SLOPE2 * currentRMS * currentRMS) + (SLOPE1 * currentRMS) + INTERCEPT;
 
-      // Zero-crossing timing for PF
       unsigned long zeroCrossTime = 0;
       for (int i = 1; i < SAMPLES_PER_WINDOW; i++) {
         if (currentSamples[i - 1] < 0 && currentSamples[i] >= 0) {
           float slope = currentSamples[i] - currentSamples[i - 1];
-          float fraction = -currentSamples[i - 1] / slope;
-          zeroCrossTime = timestamps[i - 1] + (unsigned long)(fraction * (timestamps[i] - timestamps[i - 1]));
+          if (slope != 0) {
+            float fraction = -currentSamples[i - 1] / slope;
+            zeroCrossTime = timestamps[i - 1] +
+                            (unsigned long)(fraction * (timestamps[i] - timestamps[i - 1]));
+          }
           break;
         }
       }
@@ -215,18 +256,22 @@ void loop() {
       float phase_diff_rad = phase_diff_deg * (M_PI / 180.0);
 
       float pf = cos(phase_diff_rad);
-      float powerW = 230.0 * currentRMS * pf; // voltage is from master; here for local calculation
 
-      Serial.print("PlugB Irms=");
+      // still using nominal voltage locally for power estimation
+      float powerW = 230.0 * currentRMS * pf;
+
+      Serial.print("Irms=");
       Serial.print(currentRMS, 3);
-      Serial.print(" PF=");
+      Serial.print(" A  PF=");
       Serial.print(pf, 3);
-      Serial.print(" P=");
+      Serial.print("  P=");
       Serial.print(powerW, 1);
-      Serial.println("W");
+      Serial.println(" W");
 
+      // 4) Send by MQTT
       sendPlugMetrics(currentRMS, powerW, pf);
 
+      // reset
       sampleIndex = 0;
       impulseDetected = false;
     }

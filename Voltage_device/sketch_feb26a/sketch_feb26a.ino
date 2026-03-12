@@ -3,26 +3,25 @@
 #include <math.h>
 
 #include <WiFi.h>
-#include <HTTPClient.h>
+#include <PubSubClient.h>
 #include <ArduinoJson.h>
 
 /* ------------------ Pins ------------------ */
 #define ADC_PIN 34
 
-/* ------------------ WiFi + Backend ------------------ */
+/* ------------------ WiFi + MQTT ------------------ */
 #define WIFI_SSID     "Akalanka"
 #define WIFI_PASSWORD "12345678"
 
-// Local backend (your laptop IP) OR Render URL later
-// Example local: "http://192.168.75.253:5000"
-#define SERVER_BASE "http://192.168.135.253:5000"
+#define MQTT_BROKER "192.168.90.253"
+#define MQTT_PORT 1883
 
 /* ------------------ Sampling ------------------ */
-#define FS       1000               // Hz
-#define F_EXPECT 50                 // nominal
+#define FS       1000
+#define F_EXPECT 50
 #define CYCLES_FOR_MEAN  10
-#define SAMPLES_PER_CYCLE (FS / F_EXPECT)            // ~20
-#define TOTAL_SAMPLES     (SAMPLES_PER_CYCLE * CYCLES_FOR_MEAN) // ~200
+#define SAMPLES_PER_CYCLE (FS / F_EXPECT)
+#define TOTAL_SAMPLES     (SAMPLES_PER_CYCLE * CYCLES_FOR_MEAN)
 
 /* ------------------ ADC/Scaling ------------------ */
 #define ADC_MAX          4095.0
@@ -39,6 +38,12 @@ LiquidCrystal_I2C lcd(0x27, 16, 2);
 
 /* ------------------ Buffers ------------------ */
 float x[TOTAL_SAMPLES];
+
+/* ------------------ MQTT ------------------ */
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
+
+const char* topicMasterMetrics = "ilm/master/metrics";
 
 /* Convert ADC reading to mains volts (instantaneous) */
 static inline float adcToMainsVolts(int adcValue) {
@@ -115,7 +120,7 @@ const char* classifyDisturbance(float Vrms) {
   if (0.90f * Vnom <= Vrms && Vrms <= 1.10f * Vnom) return "VOLT NORMAL";
   else if (Vrms <= 0.10f * Vnom) return "INTERRUPT";
   else if (Vrms < 0.90f * Vnom) return "VOLT SAG";
-  else return "VOLT SWELL"; // ✅ fixed
+  else return "VOLT SWELL";
 }
 
 void updateLCD(float Vrms, float freq, const char* status) {
@@ -137,31 +142,39 @@ void connectWiFi() {
     Serial.print(".");
     delay(500);
   }
-  Serial.println("\n✅ WiFi Connected");
+  Serial.println("\nWiFi Connected");
   Serial.print("IP: ");
   Serial.println(WiFi.localIP());
 }
 
-void sendMasterToBackend(float Vrms, float freq) {
-  if (WiFi.status() != WL_CONNECTED) return;
+void connectMQTT() {
+  while (!mqttClient.connected()) {
+    Serial.print("Connecting MQTT...");
 
-  String url = String(SERVER_BASE) + "/api/ingest/master";
+    if (mqttClient.connect("esp32-master")) {
+      Serial.println("connected");
+    } else {
+      Serial.print("failed, rc=");
+      Serial.print(mqttClient.state());
+      Serial.println(" retrying in 2 seconds");
+      delay(2000);
+    }
+  }
+}
+
+void sendMasterToMQTT(float Vrms, float freq) {
+  if (!mqttClient.connected()) return;
 
   StaticJsonDocument<128> doc;
   doc["voltage_rms"] = Vrms;
-  doc["frequency"]   = freq;
+  doc["frequency"] = freq;
 
-  String body;
-  serializeJson(doc, body);
+  char payload[128];
+  serializeJson(doc, payload, sizeof(payload));
 
-  HTTPClient http;
-  http.begin(url);
-  http.addHeader("Content-Type", "application/json");
-  int code = http.POST(body);
-  http.end();
-
-  Serial.print("POST /api/ingest/master -> ");
-  Serial.println(code);
+  bool ok = mqttClient.publish(topicMasterMetrics, payload);
+  Serial.print("Published master metrics: ");
+  Serial.println(ok ? "OK" : "FAILED");
 }
 
 void setup() {
@@ -180,9 +193,21 @@ void setup() {
   lcd.clear();
 
   connectWiFi();
+
+  mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
 }
 
 void loop() {
+  if (WiFi.status() != WL_CONNECTED) {
+    connectWiFi();
+  }
+
+  if (!mqttClient.connected()) {
+    connectMQTT();
+  }
+
+  mqttClient.loop();
+
   sampleBlock();
 
   float mean = computeMean(x, TOTAL_SAMPLES);
@@ -200,8 +225,7 @@ void loop() {
   Serial.print(" Hz, ");
   Serial.println(status);
 
-  // ✅ Send to backend (master values)
-  sendMasterToBackend(Vrms, freq);
+  sendMasterToMQTT(Vrms, freq);
 
-  delay(500); // sending twice per second is enough
+  delay(500);
 }
